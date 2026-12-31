@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Egg Escape: Farm Run</title>
+<meta name="claude:search" content="A 3D endless runner where a rolling egg dodges tractors, hay bales and clotheslines on an Indian farm road. Swipe to change lanes, jump and slide, and collect coins. Similar in style to lane-based running games.">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;800&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;overflow:hidden;background:#8fd0ee;font-family:'Baloo 2',system-ui,sans-serif;color:#3a1c0d;touch-action:none;user-select:none}
+canvas{display:block;width:100%;height:100%}
+#hud{position:fixed;top:0;left:0;right:0;padding:calc(10px + env(safe-area-inset-top,0px)) 10px;display:flex;gap:8px}
+.plate,button{background:#ffd54a;border:3px solid #b3261e;border-radius:12px;box-shadow:0 0 0 3px #0d6b63;font:800 18px 'Baloo 2',system-ui;color:#3a1c0d;padding:4px 12px}
+#pause{margin-left:auto;min-width:48px}
+.panel{position:fixed;left:16px;right:16px;bottom:calc(20px + env(safe-area-inset-bottom,0px));max-width:420px;margin:auto;padding:16px;text-align:center;background:#fff4d6;border:5px solid #b3261e;outline:5px solid #0d6b63;border-radius:20px}
+h1{font-size:42px;line-height:.95;color:#b3261e;text-shadow:2px 2px #ffd54a}
+h1 small{display:block;font-size:24px;color:#0d6b63}
+p{margin:8px 0;font-weight:600}
+.panel button{font-size:22px;margin:6px;cursor:pointer}
+[hidden]{display:none!important}
+
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud"><div class="plate">Score <b id="score">0</b></div><div class="plate">Coins <b id="coins">0</b></div><button id="pause" aria-label="Pause">II</button></div>
+<section id="menu" class="panel"><h1>Egg Escape<small>Farm Run</small></h1>
+<p>Swipe left or right to change lane, up to jump, down to slide.<br>Keyboard: arrow keys, P to pause.</p>
+<p id="result"></p>
+<button id="play">Start rolling</button><button id="resume" hidden>Resume</button></section>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// Scene, lighting and the scrolling countryside
+const LANES = [-2.2, 0, 2.2];
+const mats = {};
+const mat = c => mats[c] || (mats[c] = new THREE.MeshStandardMaterial({ color: c, roughness: .85 }));
+function mesh(geo, color, x = 0, y = 0, z = 0, parent) {
+  const m = new THREE.Mesh(geo, mat(color));
+  m.position.set(x, y, z); m.castShadow = true;
+  if (parent) parent.add(m);
+  return m;
+}
+const box = (p, c, w, h, d, x, y, z) => mesh(new THREE.BoxGeometry(w, h, d), c, x, y, z, p);
+const cyl = (p, c, rt, rb, h, x, y, z, s = 10) => mesh(new THREE.CylinderGeometry(rt, rb, h, s), c, x, y, z, p);
+const ball = (p, c, r, x, y, z) => mesh(new THREE.SphereGeometry(r, 12, 10), c, x, y, z, p);
+
+const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('game'), antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputEncoding = THREE.sRGBEncoding;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9fd6ee).convertSRGBToLinear();
+scene.fog = new THREE.Fog(0xf2d7a6, 35, 95);
+const camera = new THREE.PerspectiveCamera(62, 1, .1, 200);
+scene.add(new THREE.HemisphereLight(0xcfe8ff, 0x8a6235, .65));
+const sun = new THREE.DirectionalLight(0xffd9a0, 1.15);
+sun.position.set(-12, 16, 6); sun.target.position.set(0, 0, -8);
+sun.castShadow = true; sun.shadow.mapSize.set(1024, 1024); sun.shadow.bias = -.001;
+Object.assign(sun.shadow.camera, { left: -16, right: 16, top: 20, bottom: -20 });
+scene.add(sun, sun.target);
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight;
+  camera.fov = camera.aspect < .7 ? 72 : 60;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+function noiseTexture(base, specks, ry, ruts) {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d'); g.fillStyle = base; g.fillRect(0, 0, 256, 256);
+  if (ruts) { g.fillStyle = 'rgba(90,50,20,.28)'; [30, 70, 110, 146, 186, 226].forEach(x => g.fillRect(x - 6, 0, 12, 256)); }
+  for (let i = 0; i < 1800; i++) { g.fillStyle = specks[i % specks.length]; g.fillRect(Math.random() * 256, Math.random() * 256, 3, 3); }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(ruts ? 1 : 6, ry); t.encoding = THREE.sRGBEncoding;
+  return t;
+}
+function ground(w, tex, x, y) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, 160), new THREE.MeshStandardMaterial({ map: tex, roughness: 1 }));
+  m.rotation.x = -Math.PI / 2; m.position.set(x, y, -60); m.receiveShadow = true; scene.add(m);
+}
+const roadTex = noiseTexture('#b9824a', ['#9c6a38', '#d3a066', '#8a5c30'], 20, true);
+const fieldTex = noiseTexture('#5f9a32', ['#4c8226', '#7cb342', '#a5b84a'], 26);
+ground(7.4, roadTex, 0, 0); ground(70, fieldTex, 0, -.03);
+for (let i = 0; i < 9; i++) {
+  const h = ball(scene, i % 2 ? 0x6f8f62 : 0x829c74, 14, -64 + i * 16, -7, -105); h.castShadow = false;
+}
+
+// Roadside props are recycled once they pass the camera
+const scenery = [];
+function prop(x, z, build) { const g = new THREE.Group(); build(g); g.position.set(x, 0, z); scene.add(g); scenery.push(g); return g; }
+function tree(g) {
+  cyl(g, 0x6b4423, .25, .4, 2.4, 0, 1.2, 0);
+  [[0, 3.2, 0, 1.4], [-.9, 2.7, .3, 1], [.9, 2.8, -.2, 1.1]].forEach(([x, y, z, r]) => ball(g, 0x2f6b2a, r, x, y, z));
+}
+function tractor(g) {
+  box(g, 0xc62828, 1.3, .7, 2, 0, .95, 0); box(g, 0x8e1b1b, 1, .5, .9, 0, 1.45, -.6);
+  box(g, 0x0d6b63, 1.3, .1, 1, 0, 2.3, .5);
+  [-.55, .55].forEach(x => box(g, 0x222222, .08, 1.1, .08, x, 1.75, .9));
+  [[-.75, .7, .65], [.75, .7, .65], [-.7, .4, -.7], [.7, .4, -.7]].forEach(([x, r, z]) => {
+    cyl(g, 0x1c1c1c, r, r, .35, x, r, z, 16).rotation.z = Math.PI / 2;
+    cyl(g, 0xffc107, r * .45, r * .45, .38, x, r, z).rotation.z = Math.PI / 2;
+  });
+  cyl(g, 0x333333, .07, .07, .9, .35, 1.9, -.8);
+}
+function hut(g) {
+  box(g, 0xd9a66c, 3, 2, 2.6, 0, 1, 0);
+  mesh(new THREE.ConeGeometry(2.7, 1.6, 4), 0xb08d3c, 0, 2.8, 0, g).rotation.y = Math.PI / 4;
+  box(g, 0x0d6b63, .08, 1.3, .8, 1.52, .65, 0); box(g, 0x0d6b63, .08, 1.3, .8, -1.52, .65, 0);
+}
+function fence(g) {
+  for (let z = -2; z <= 2; z += 2) box(g, 0x8d5a2b, .16, 1, .16, 0, .5, z);
+  [.45, .8].forEach(y => box(g, 0xa06a35, .08, .12, 5, 0, y, 0));
+}
+function crops(g) {
+  for (let i = 0; i < 24; i++) {
+    const c = mesh(new THREE.ConeGeometry(.22, .8, 5), i % 3 ? 0x8bc34a : 0xe5b934, (i % 4) * .8, .4, Math.floor(i / 4) * .8, g);
+    c.castShadow = false;
+  }
+}
+for (let i = 0; i < 18; i++) {
+  const z = 6 - i * 5, s = i % 2 ? 1 : -1;
+  prop(-4.4, z, fence); prop(4.4, z, fence);
+  prop(s * (7 + Math.random() * 3), z, tree);
+  prop(-s * 7.6 - 1.2, z, crops);
+  if (i % 6 === 2) prop(-s * 12, z, hut);
+  if (i % 9 === 4) prop(s * 5.8, z - 2.5, tractor);
+}
+function scrollWorld(d) {
+  roadTex.offset.y = (roadTex.offset.y + d / 8) % 1;
+  fieldTex.offset.y = (fieldTex.offset.y + d / (160 / 26)) % 1;
+  for (const p of scenery) { p.position.z += d; if (p.position.z > 14) p.position.z -= 90; }
+}
+
+</script>
+<script>
+// Egg hero, obstacles, coins, crack effect and the farmer
+const egg = new THREE.Group(), spin = new THREE.Group(), R = .6;
+scene.add(egg); egg.add(spin);
+const shellPts = [];
+for (let i = 0; i <= 20; i++) { const a = Math.PI * i / 20; shellPts.push(new THREE.Vector2(Math.sin(a) * R * (1 - .1 * Math.cos(a)), -Math.cos(a) * .72)); }
+const shell = mesh(new THREE.LatheGeometry(shellPts, 24), 0xfffaf0, 0, 0, 0, spin);
+shell.rotation.z = Math.PI / 2; // long axis across the road, so it rolls
+for (const side of [1, -1]) { // a face on each side of the roll
+  for (const x of [-.2, .2]) {
+    ball(spin, 0x2b1a12, .085, x, .13 * side, .55 * side);
+    ball(spin, 0xffffff, .03, x + .03, .16 * side, .63 * side);
+    ball(spin, 0xff9aa2, .065, x * 1.9, -.04 * side, .53 * side);
+  }
+  const smile = mesh(new THREE.TorusGeometry(.11, .025, 6, 12, Math.PI), 0x8a2b1d, 0, -.08 * side, .59 * side, spin);
+  smile.rotation.z = side > 0 ? Math.PI : 0;
+}
+
+const things = []; // live obstacles and coins
+const BUILD = {
+  hay(g) { cyl(g, 0xd9a93a, .45, .45, 1.6, 0, .45, 0, 14).rotation.z = Math.PI / 2; [-.4, .4].forEach(x => cyl(g, 0x8d5a2b, .47, .47, .1, x, .45, 0, 14).rotation.z = Math.PI / 2); },
+  line(g) { [-.95, .95].forEach(x => cyl(g, 0x9c7a3c, .07, .07, 2.4, x, 1.2, 0)); box(g, 0x9c7a3c, 2, .1, .1, 0, 2.3, 0);
+    [0xe91e63, 0xff9800, 0x1e88e5].forEach((c, i) => box(g, c, .6, 1.4, .08, -.6 + i * .6, 1.6, 0)); },
+  tractor
+};
+function addThing(kind, lane, z, y = 0) {
+  const g = new THREE.Group();
+  if (kind === 'coin') {
+    cyl(g, 0xffc928, .32, .32, .09, 0, 0, 0, 18).rotation.x = Math.PI / 2;
+    cyl(g, 0xfff08a, .18, .18, .11, 0, 0, 0, 14).rotation.x = Math.PI / 2;
+  } else BUILD[kind](g);
+  g.position.set(LANES[lane], y, z); scene.add(g); things.push({ g, kind });
+}
+// Each row leaves at least one lane free of tractors
+function spawnRow(z) {
+  const order = [0, 1, 2].sort(() => Math.random() - .5);
+  const count = Math.random() < .55 ? 1 : 2;
+  for (let i = 0; i < count; i++) addThing(['hay', 'line', 'tractor'][Math.random() * 3 | 0], order[i], z);
+  for (let i = 0; i < 4; i++) addThing('coin', order[2], z + 3 - i * 1.6, .7);
+}
+function clearThings() { things.forEach(t => scene.remove(t.g)); things.length = 0; }
+
+const debris = new THREE.Group(); scene.add(debris);
+function crackEgg(pos) {
+  egg.visible = false; debris.clear();
+  for (let i = 0; i < 16; i++) {
+    const m = new THREE.Mesh(new THREE.SphereGeometry(.62, 4, 3, i * .8, .8, (i % 3) * 1.05, 1), new THREE.MeshStandardMaterial({ color: 0xfffaf0, side: THREE.DoubleSide }));
+    m.position.copy(pos); m.castShadow = true;
+    m.userData.v = new THREE.Vector3(Math.random() * 6 - 3, 2 + Math.random() * 5, Math.random() * 6 - 2);
+    debris.add(m);
+  }
+  const white = cyl(debris, 0xffffff, 1.1, 1.2, .04, pos.x, .03, pos.z, 11);
+  const yolk = ball(debris, 0xffb300, .4, pos.x, .12, pos.z); yolk.scale.y = .5;
+}
+function updateDebris(dt) {
+  for (const m of debris.children) {
+    const v = m.userData.v; if (!v) continue;
+    v.y -= 14 * dt; m.position.addScaledVector(v, dt); m.rotation.x += v.z * dt * 2; m.rotation.z += v.x * dt * 2;
+    if (m.position.y < .1) { m.position.y = .1; v.set(0, 0, 0); m.userData.v = null; }
+  }
+}
+
+const farmer = new THREE.Group(); farmer.visible = false; scene.add(farmer);
+const legs = [-.25, .25].map(x => { const l = new THREE.Group(); l.position.set(x, 1, 0); cyl(l, 0xf5f0e1, .2, .13, 1, 0, -.5, 0); box(l, 0x5d3a1a, .28, .14, .45, 0, -.98, .08); farmer.add(l); return l; });
+cyl(farmer, 0x1976d2, .4, .52, 1.1, 0, 1.55, 0);
+ball(farmer, 0xb9784f, .38, 0, 2.45, 0);
+const turban = ball(farmer, 0xff6f00, .42, 0, 2.72, 0); turban.scale.y = .6;
+ball(farmer, 0xff6f00, .14, .2, 2.95, 0);
+[-1, 1].forEach(s => { ball(farmer, 0xffffff, .09, s * .13, 2.52, .32); ball(farmer, 0x111111, .045, s * .13, 2.52, .4);
+  box(farmer, 0x151515, .27, .08, .08, s * .13, 2.32, .37).rotation.z = -s * .35; });
+const arm = new THREE.Group(); arm.position.set(.42, 1.95, 0); farmer.add(arm);
+cyl(arm, 0xb9784f, .11, .11, .8, 0, -.1, .35).rotation.x = 1.3;
+cyl(arm, 0x2b2b2b, .65, .5, .14, 0, -.15, 1.25, 20);
+box(arm, 0x5d3a1a, .1, .08, .5, 0, -.15, .55);
+const fried = new THREE.Group(); fried.position.set(0, -.04, 1.25); arm.add(fried);
+cyl(fried, 0xffffff, .46, .5, .06, 0, 0, 0, 9);
+ball(fried, 0xffb300, .2, 0, .06, 0).scale.y = .6;
+[-.07, .07].forEach(x => ball(fried, 0x2b1a12, .03, x, .19, 0));
+
+</script>
+<script>
+// Input, rules and the main loop
+const $ = id => document.getElementById(id);
+let state = 'menu', lane, y, vy, slide, speed, dist, coins, nextRow, clock = 0, roll = 0, overT = 0, shown = false, audio;
+let best = 0; try { best = +localStorage.getItem('eggBest') || 0; } catch (e) {}
+const hit = new THREE.Vector3();
+
+function beep(f, d = .1, type = 'triangle') {
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+    o.type = type; o.frequency.setValueAtTime(f, t); g.gain.setValueAtTime(.12, t);
+    g.gain.exponentialRampToValueAtTime(.001, t + d); o.connect(g); g.connect(audio.destination); o.start(); o.stop(t + d);
+  } catch (e) {}
+}
+const score = () => Math.floor(dist) + coins * 10;
+function hud() { $('score').textContent = score(); $('coins').textContent = coins; }
+function reset() {
+  clearThings(); debris.clear(); farmer.visible = false; egg.visible = true;
+  lane = 1; y = vy = slide = dist = coins = overT = 0; speed = 12; nextRow = 0; shown = false;
+  egg.position.set(0, R, 0);
+  for (let z = -28; z > -80; z -= 13) spawnRow(z);
+  hud();
+}
+function start() { reset(); state = 'run'; $('menu').hidden = true; $('pause').hidden = false; beep(520); }
+function pause(on) {
+  if (state !== (on ? 'run' : 'pause')) return;
+  state = on ? 'pause' : 'run';
+  $('menu').hidden = !on; $('resume').hidden = !on; $('play').textContent = 'Restart';
+  $('result').textContent = on ? 'Paused' : '';
+}
+function crash() {
+  state = 'over'; hit.copy(egg.position); crackEgg(hit); $('pause').hidden = true;
+  beep(160, .4, 'sawtooth'); if (navigator.vibrate) navigator.vibrate(150);
+  if (score() > best) { best = score(); try { localStorage.setItem('eggBest', best); } catch (e) {} }
+}
+function act(a) {
+  if (state !== 'run') return;
+  if (a === 'left' && lane > 0) lane--;
+  if (a === 'right' && lane < 2) lane++;
+  if (a === 'up' && y === 0) { vy = 9.5; slide = 0; beep(380, .15); }
+  if (a === 'down') { slide = .75; if (y > 0) vy = -14; beep(220, .12); }
+}
+let touch = null;
+const canvas = $('game');
+canvas.addEventListener('pointerdown', e => touch = [e.clientX, e.clientY]);
+canvas.addEventListener('pointermove', e => {
+  if (!touch) return;
+  const dx = e.clientX - touch[0], dy = e.clientY - touch[1];
+  if (Math.max(Math.abs(dx), Math.abs(dy)) < 28) return;
+  act(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'right' : 'left') : (dy > 0 ? 'down' : 'up'));
+  touch = null;
+});
+addEventListener('pointerup', () => touch = null);
+addEventListener('keydown', e => {
+  const a = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down', ' ': 'up' }[e.key];
+  if (a) { e.preventDefault(); act(a); }
+  if (e.key === 'p' || e.key === 'Escape') pause(state === 'run');
+});
+$('play').onclick = start; $('resume').onclick = () => pause(false); $('pause').onclick = () => pause(true);
+document.addEventListener('visibilitychange', () => document.hidden && pause(true));
+
+function run(dt) {
+  speed = Math.min(26, speed + dt * .22);
+  const d = speed * dt; dist += d; scrollWorld(d);
+  egg.position.x += (LANES[lane] - egg.position.x) * Math.min(1, dt * 14);
+  vy -= 26 * dt; y = Math.max(0, y + vy * dt); if (y === 0) vy = 0;
+  slide = Math.max(0, slide - dt);
+  const low = slide > 0 && y === 0, sy = low ? .55 : 1;
+  egg.scale.y += (sy - egg.scale.y) * Math.min(1, dt * 18);
+  egg.position.y = y + R * egg.scale.y;
+  roll -= d / R; spin.rotation.x = roll; egg.rotation.z = (egg.position.x - LANES[lane]) * .15;
+  nextRow += d;
+  if (nextRow > 13) { nextRow -= 13; spawnRow(-67); }
+  for (let i = things.length - 1; i >= 0; i--) {
+    const { g, kind } = things[i], before = g.position.z;
+    g.position.z += d;
+    const near = before < 1 && g.position.z > -1 && Math.abs(g.position.x - egg.position.x) < 1;
+    let gone = g.position.z > 10;
+    if (kind === 'coin') {
+      g.rotation.y += dt * 4;
+      if (near && Math.abs(g.position.y - egg.position.y) < 1) { coins++; gone = true; beep(980, .08); }
+    } else if (near && (kind === 'tractor' || (kind === 'hay' && y < .8) || (kind === 'line' && !low))) crash();
+    if (gone) { scene.remove(g); things.splice(i, 1); }
+  }
+  hud();
+}
+// Farmer runs in, scoops up the yolk and fries it
+function cook(dt) {
+  overT += dt; updateDebris(dt);
+  if (overT < .8) return;
+  const k = Math.min(1, (overT - .8) / 1.4), side = hit.x > 0 ? -1 : 1;
+  farmer.visible = true;
+  farmer.position.set(hit.x + side * 4 * (1 - k), k < 1 ? Math.abs(Math.sin(overT * 14)) * .18 : 0, hit.z - .6);
+  farmer.rotation.y = k < 1 ? -side * Math.PI / 2 : 0;
+  legs.forEach((l, i) => l.rotation.x = k < 1 ? Math.sin(overT * 14 + i * Math.PI) * .8 : 0);
+  fried.visible = k >= 1;
+  if (k >= 1) {
+    debris.clear();
+    const f = (overT - 2.2) % 1.2;
+    fried.position.y = -.04 + (f < .6 ? Math.sin(f / .6 * Math.PI) * 1.1 : 0);
+    fried.rotation.x = f < .6 ? f / .6 * Math.PI * 2 : 0;
+    arm.rotation.x = f < .2 ? -.3 : 0;
+  }
+  if (overT > 3.2 && !shown) {
+    shown = true; $('menu').hidden = false; $('resume').hidden = true; $('play').textContent = 'Restart';
+    $('result').textContent = `Fried! Score ${score()}, coins ${coins}, best ${best}`;
+  }
+}
+const look = new THREE.Vector3(0, .5, -6), want = new THREE.Vector3();
+camera.position.set(0, 4.2, 6.5);
+function frame(t) {
+  const dt = Math.min(.04, (t - clock) / 1000 || 0); clock = t;
+  if (state === 'run') run(dt); else if (state === 'over') cook(dt);
+  if (state !== 'pause') {
+    const over = state === 'over';
+    want.set(over ? hit.x : egg.position.x * .55, over ? 3 : 4.2, over ? hit.z + 6 : 6.5);
+    camera.position.lerp(want, Math.min(1, dt * 4));
+    want.set(over ? hit.x : egg.position.x * .3, over ? .6 : .5, over ? hit.z : -6);
+    look.lerp(want, Math.min(1, dt * 4)); camera.lookAt(look);
+  }
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+reset(); $('pause').hidden = true; requestAnimationFrame(frame);
+
+</script>
+</body>
+</html>
